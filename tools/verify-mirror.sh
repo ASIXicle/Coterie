@@ -4,8 +4,10 @@
 #   bash tools/verify-mirror.sh            # from any clone; exit 0 = mirrored, 1 = something is not
 #
 # Names and paths are data: section 3's live-file → source-file pairs come from
-# tools/verify-mirror.pairs (one "LIVE SOURCE" per line, # comments), or $PAIRS. The deploy
-# checkout is $DEPLOY (default /opt/flock), the served tree $SRV (default /srv/portal).
+# tools/verify-mirror.pairs (one "LIVE SOURCE" per line, # comments), or $PAIRS. A line
+# "@render DIR RENDERER" marks DIR as build output: its pairs are compared against a fresh
+# render, never against what DIR holds. The deploy checkout is $DEPLOY (default /opt/flock),
+# the served tree $SRV (default /srv/portal).
 #
 # Protocol this tool closes: every deploy block handed to
 # the operator ends with this script, the operator pastes its output back, and the sender
@@ -70,13 +72,50 @@ npairs=0
 # installed files share one (two units' drop-ins are both 10-something.conf): a DIFFERS
 # against a bare name then names neither file. So every basename that occurs more than once
 # in the pairs list is printed as parent/basename, and the column is as wide as the widest label.
-lives=(); rels=(); labels=(); width=0
-while read -r live rel _; do
+lives=(); rels=(); labels=(); width=0; rdirs=(); rcmds=()
+while read -r live rel extra _; do
   case "$live" in ''|'#'*) continue;; esac
+  if [ "$live" = "@render" ]; then
+    # both paths stay inside the scratch copy: DIR is removed there with rm -rf, so an absolute
+    # path or a .. segment is refused here rather than trusted
+    rel=${rel%/}
+    if [ -z "$rel" ] || [ -z "$extra" ]; then echo "   HOLD malformed line in $PAIRS: '@render' wants a build directory and a renderer"; bad=1
+    else case "/$rel/ /$extra/" in
+      *//*|*/../*|*/./*) echo "   HOLD malformed line in $PAIRS: '@render $rel $extra' -- both paths must be relative, with no . or .. segment"; bad=1;;
+      *) rdirs+=("$rel"); rcmds+=("$extra");;
+    esac; fi
+    continue
+  fi
   [ -n "$rel" ] || { echo "   HOLD malformed line in $PAIRS: '$live' has no source path"; bad=1; continue; }
   live=${live//\$SRV/$SRV}   # only $SRV is expanded; nothing else in the line is interpreted
   lives+=("$live"); rels+=("$rel")
 done < <(grep -v '^$' "$PAIRS" 2>/dev/null)
+# Build output is never committed, so whatever a build directory in the checkout last held says
+# nothing about the source: it goes stale the first time someone renders and deploys from another
+# tree. A pairs line "@render DIR RENDERER" compares the pairs under DIR against a fresh render
+# instead. The checkout (without .git) is copied to a private scratch directory, DIR is emptied
+# there, and RENDERER (a path in the checkout) runs on the copy and must write DIR again. The
+# checkout itself is never written; the scratch directory goes when the script exits.
+rroot=()
+if [ ${#rdirs[@]} -gt 0 ]; then
+  rtop=$(mktemp -d) || { echo "   HOLD mktemp failed -- cannot render"; bad=1; rtop=""; }
+  [ -z "$rtop" ] || trap 'rm -rf "${rtop:?}"' EXIT
+  k=0
+  while [ $k -lt ${#rdirs[@]} ]; do
+    d=${rdirs[$k]}; c=${rcmds[$k]}; rroot+=(""); k=$((k+1))
+    [ -n "$rtop" ] || continue
+    r=$rtop/$k; mkdir -p "$r"
+    if ! ( set -o pipefail; tar -C "$src" --exclude=./.git -cf - . | tar -C "$r" -xf - ) 2>/dev/null; then
+      echo "   HOLD could not copy $src to render $d"; bad=1
+    # a clean environment: only the checkout and its own config decide the render, never
+    # whatever the caller happens to have exported (a stray TTYD= would read as a false DIFFERS)
+    elif rm -rf "${r:?}/${d:?}" && [ -f "$r/$c" ] && env -i PATH="$PATH" HOME="$HOME" bash "$r/$c" >"$r.log" 2>&1 && [ -d "$r/$d" ]; then
+      rroot[$((k-1))]=$r
+    else
+      echo "   HOLD could not render $d with $c as $(id -un): $(tail -n 1 "$r.log" 2>/dev/null)"; bad=1
+    fi
+  done
+fi
 for live in "${lives[@]}"; do
   b=$(basename "$live"); n=0
   for o in "${lives[@]}"; do [ "$(basename "$o")" = "$b" ] && n=$((n+1)); done
@@ -86,13 +125,20 @@ done
 i=0
 while [ $i -lt ${#lives[@]} ]; do
   live=${lives[$i]}; rel=${rels[$i]}; label=${labels[$i]}; i=$((i+1))
-  want=$src/$rel; npairs=$((npairs+1))
+  want=$src/$rel; how="the checkout"; rendered=no; npairs=$((npairs+1))
+  k=0
+  while [ $k -lt ${#rdirs[@]} ]; do
+    case "$rel" in "${rdirs[$k]}"/*) rendered=yes; how="a fresh render of the checkout"; want=${rroot[$k]:+${rroot[$k]}/$rel};; esac
+    k=$((k+1))
+  done
   printf '   %-*s ' "$width" "$label"
   if [ ! -e "$live" ]; then echo "NOTE not installed -- listed in the pairs file but absent on this host (deleted, or never deployed?)"; warn=1
+  elif [ -z "$want" ]; then echo "HOLD not compared -- its render failed (above)"; bad=1
+  elif [ ! -e "$want" ] && [ "$rendered" = yes ]; then echo "HOLD the render did not produce $rel -- the pairs line or the renderer is wrong"; bad=1
   elif [ ! -e "$want" ]; then echo "NOTE no counterpart at $rel in the checkout (not rendered yet?)"; warn=1
   elif [ ! -r "$live" ] || [ ! -r "$want" ]; then echo "HOLD cannot read it as $(id -un) -- run as root to compare"; bad=1
-  elif cmp -s "$live" "$want"; then echo "matches the checkout"
-  else echo "DIFFERS from the checkout -- redeploy, or find out who edited it"; bad=1; fi
+  elif cmp -s "$live" "$want"; then echo "matches $how"
+  else echo "DIFFERS from $how -- redeploy, or find out who edited it"; bad=1; fi
 done
 [ "$npairs" != 0 ] || { echo "   HOLD no pairs listed in $PAIRS -- a green section 3 with nothing compared is not a result"; bad=1; }
 

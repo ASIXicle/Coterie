@@ -158,6 +158,7 @@ EOF
   [ -z "${chorusd_port_override:-}" ] || echo "Environment=CHORUSD_PORT=$CHORUSD_PORT"
   [ -z "${CHORUSD_STATE_DIR:-}" ] || echo "Environment=CHORUSD_STATE_DIR=$CHORUSD_STATE_DIR"
   [ -z "${COTERIE_AGENTS_JSON:-}" ] || echo "Environment=COTERIE_AGENTS_JSON=$COTERIE_AGENTS_JSON"
+  echo "Environment=CHORUSD_HOOK_TOKENS=$HOOK_TOKENS_FILE"
   cat <<'EOF'
 Restart=on-failure
 RestartSec=2
@@ -200,7 +201,8 @@ EOF
 # transcript, and reports it; chorusd ignores a Stop from a different chorus.
 # Without jq or a transcript it degrades to the plain {"bird": ...} post.
 # The UserPromptSubmit hook posts {"event":"prompt"} so the doorbell knows the
-# agent is mid-turn and holds its ring until the Stop (chorusd v4, 2026-09-10).
+# agent is mid-turn and holds its ring until the Stop (chorusd v4, 2026-09-10). Since 2026-11-30 it
+# is the same script with a second word, so both posts carry the agent's hook token.
 # The Stop hook body lives in bin/stop-hook.in, not inline here: the inline version had
 # grown past reading, and every edit to it rewrote four settings.json files that Hook &
 # Shield hash-baselines. Behind a stable command line, improving the hook no longer moves
@@ -211,7 +213,7 @@ bash -n "$out/$STOP_HOOK_NAME"
 
 for name in $names; do
   cmd="/usr/local/bin/$STOP_HOOK_NAME $name"
-  pcmd="curl -sm 3 -X POST -H 'Content-Type: application/json' -d '{\"bird\":\"$name\",\"event\":\"prompt\"}' http://127.0.0.1:$CHORUSD_PORT/hook >/dev/null 2>&1 || true"
+  pcmd="/usr/local/bin/$STOP_HOOK_NAME $name prompt"   # the same script, so the prompt post carries the token too
   jq -n --arg cmd "$cmd" --arg pcmd "$pcmd" '{"Stop":[{"hooks":[{"type":"command","command":$cmd,"async":true}]}],"UserPromptSubmit":[{"hooks":[{"type":"command","command":$pcmd,"async":true}]}]}' > "$out/hook.$name.json"
 done
 

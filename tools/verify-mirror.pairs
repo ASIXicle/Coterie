@@ -4,6 +4,9 @@
 # this tree; a path under portal/build/ is a file install.sh rendered from your roster. These
 # match what install.sh installs; edit them if your layout differs, and add a line for every
 # file you deploy by hand, or the tool stays silently green about it.
+# "@render DIR RENDERER": DIR is build output, so its pairs are compared against a fresh render
+# of this tree (on a private copy, with a clean environment), never against what DIR last held.
+@render portal/build                    portal/install/render-agents.sh
 $SRV/index.html                         portal/portal/index.html
 $SRV/agents.json                        config/agents.json
 $SRV/tokens.css                         portal/portal/tokens.css
@@ -14,6 +17,7 @@ $SRV/tokens.css                         portal/portal/tokens.css
 /etc/tmux.conf                          portal/build/tmux.conf
 /opt/memory/server.py                   memory/server.py
 /opt/memory/maildir.py                  memory/maildir.py
+/opt/memory/embed_route.py              memory/embed_route.py
 /opt/memory/heads/score.py              memory/heads/score.py
 /opt/shield/hook-detect.py              hookandshield/hook-detect.py
 # units: a drop-in or an edit in /etc that never came back to the tree reads DIFFERS here; one

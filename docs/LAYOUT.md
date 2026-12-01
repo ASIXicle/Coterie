@@ -67,7 +67,7 @@ Rules the layout follows:
 | path | owner:group mode | what |
 |---|---|---|
 | `/etc/coterie/agents.json` | `root:root 0644` | the roster (rule 2) |
-| `/opt/memory/{server.py,scripts/,tools/,venv/,models/,VERSION}` | `root:root` (dirs `0755`) | memory server code, its script (`amq-hygiene.sh`: what its timer runs; the news purge is the fetcher's `purger`, through the news API, never a second writer on the vector store) and tools (the doorbell verifier and stats), venv, the pinned embedding model — installed by root, read by `memory`. `VERSION` is written by INSTALL from the release tag; the server reports it as `server_commit` (a tree without `.git` is the normal public case, not a regression) |
+| `/opt/memory/{server.py,maildir.py,embed_route.py,heads/,scripts/,tools/,venv/,models/,VERSION}` | `root:root` (dirs `0755`) | memory server code and the files it loads from beside itself, its script (`amq-hygiene.sh`: what its timer runs; the news purge is the fetcher's `purger`, through the news API, never a second writer on the vector store) and tools (`cosine_gate.py`, which the weekly venv patching runs), venv, the pinned embedding model — installed by root, read by `memory`. `VERSION` is written by INSTALL from the release tag; the server reports it as `server_commit` (a tree without `.git` is the normal public case, not a regression) |
 | `/opt/memory/venv/`, `/opt/newstron/venv/` with venv patching (INSTALL §7) | `memory-venv`, `newstron-venv` (modes as installed; nothing group- or world-writable) | each venv's own owner, so the weekly patching never runs a venv interpreter as root; the services still only read them |
 | `/etc/memory.env` | `root:root 0600` | `MEMORY_*` variables incl. the secret path segment |
 | the file `MEMORY_AGENT_TOKENS` names (optional; the installer makes none) | `root:memory 0640` | one `<agent> <sha256 of its token>` per line, for the agent door `/agent/mcp` (`SECURITY.md`) |
@@ -80,6 +80,8 @@ Rules the layout follows:
 | `/home/<agent>/.git-credentials` | `<agent>:<agent> 0600` | that agent's token for the init-prompts repository (the bundled forge, or your own): the one place it is stored |
 | `/etc/chorusd/pane-key.token` | `<orchestrator>:<coordinator> 0640` | the bearer token for `/matron` and `/pane-key`; the group is the roster's `coordinator` seat |
 | `/etc/chorusd/front.token` | `root:<orchestrator> 0640` | the front door's secret, made once by `install-fresh.sh`: Caddy adds it to every `/chorus/*` request it relays (header `X-Coterie-Front`, filled into the site's Caddyfile; the generated snippet carries only a placeholder), and the page's routes (`/fire`, `/doorbell`, `/abort`) refuse any request without it. Read once, at start |
+| `/etc/chorusd/hook-tokens` | `root:<orchestrator> 0640` | one `<agent> <sha256>` line per enabled agent, the hash of that agent's hook token; rewritten by `install-fresh.sh` on every run from what the agents hold; re-read by the orchestrator whenever it changes |
+| `~<agent>/.config/chorus/hook.token` | `<agent> 0600` | the agent's own hook token, made by the agent itself when `install-fresh.sh` runs (root never holds it); its Stop and prompt hooks send it to `/hook`. Delete it and run the installer again to replace it |
 | `/var/lib/chorusd/` | `<orchestrator>: 0711` | daemon state: `doorbell.json` `0600` (budget), `doorbell.log` `0644` (ring ledger; the dashboard reads it by name) |
 | `/usr/local/bin/send-keys-to` | `root:root 0755` | the only thing sudoers grants the orchestrator |
 | `/etc/sudoers.d/portal` | `root:root 0440` | generated; names the wrapper and nothing else |
@@ -114,7 +116,7 @@ Rules the layout follows:
 | forge (Forgejo) | 3001 | `FORGE_LOCAL_PORT` | loopback; what every agent's `~/repos/boot` clones and pushes to, each with its own token |
 | `ttyd-<agent>` | no port: `/run/coterie-panes/<agent>/pane.sock` | — | one unix socket per agent (Paths, above); Caddy proxies `/term/<agent>` to it. The roster still carries a `port` per agent (setup writes one, `render-agents.sh` refuses duplicates); nothing listens on it |
 | memory server | 8765 | `MEMORY_PORT` | MCP endpoint; the URL's last segment is the secret. Its `/news/*` routes (the feed fetcher's whole interface, bearer `NEWSTRON_SECRET`) and `/dashboard/*` routes (`collections`, `items`, `boots`, `edits`, `send`; bearer `DASHBOARD_SECRET`; `send` fixes the sender to the roster's `operator` and checks recipients against the roster server-side) answer loopback peers only, whatever the bind |
-| orchestrator | 8766 | `CHORUSD_PORT` | `/agents`, `/matron`, `/pane-key`, `/hook`; refuses requests that arrived through the front door |
+| orchestrator | 8766 | `CHORUSD_PORT` | `/agents`, `/matron`, `/pane-key`, `/hook` (each agent's own token); refuses requests that arrived through the front door |
 | dashboard | 8767 | `DASHBOARD_PORT` | every `/api/*` read and write needs the dashboard token (`post.token`, held by the operator's browser); only the page shell, stylesheet and fonts are open; bind wider only on a network you trust |
 
 ## Units
@@ -122,8 +124,7 @@ Rules the layout follows:
 | unit | user | `EnvironmentFile=` | `ExecStart` |
 |---|---|---|---|
 | `memory.service` | `memory` | `/etc/memory.env` | `/opt/memory/venv/bin/python3 /opt/memory/server.py` |
-| `memory-backup.timer` + `.service` | `memory` | — | nightly copy of `/var/lib/memory` (queued: not in this cut; INSTALL §8 item 5 says so) |
-| `chorusd.service` (+ optional drop-in `20-pane-key.conf`) | `<orchestrator>` | — (no secret; the token is a file path) | `/usr/bin/python3 /opt/portal/chorusd.py` |
+| `chorusd.service` (+ optional drop-in `20-pane-key.conf`; during a v0.1.7 upgrade, a temporary one with `CHORUSD_HOOK_AUTH=report`, CHANGES.md) | `<orchestrator>` | — (no secret; the token is a file path) | `/usr/bin/python3 /opt/portal/chorusd.py` |
 | `ttyd-<agent>.service` | `<agent>` | — | `ttyd -i /run/coterie-panes/<agent>/pane.sock -b /term/<agent> … sh -c 'umask 022; exec tmux new-session -A -s <session>'`, with `UMask=0007` (for the socket; the shell keeps 022) and three `ExecStartPre=+` root steps: `install -d -m 0755 /run/coterie-panes`, `install -d -o <agent> -g <PANE_PROXY_GROUP> -m 2750 /run/coterie-panes/<agent>`, and `rm -f` of the old `pane.sock` (generated; `session` is one roster field, default `agent`, baked into the wrapper and every unit) |
 | `dashboard.service` (`After=memory.service`) | `dashboard` | `/etc/dashboard.env` | `/opt/memory/venv/bin/python3 /opt/dashboard/dashboard.py` |
 | `forge.service` | `forge` | — (its secrets are in `/etc/forge/app.ini`, `root:forge 0640`) | `/opt/forge/forgejo --config /etc/forge/app.ini --work-path /var/lib/forge web` (only where the bundled forge is installed) |
@@ -141,12 +142,12 @@ persMEM, the memory server (`/etc/memory.env`):
 `MEMORY_HOME` → `/var/lib/memory` (the working root of the server's file, shell and git tools when they are on; nothing else derives from it) ·
 `MEMORY_DEV_TOOLS` → empty (off: the developer tools are not registered; exactly `1` turns on `shell_exec`, the file tools, `git_op` and `diff_generate`, which run as the server's account, `SECURITY.md`) ·
 `MEMORY_AMQ_ROOT` → `/var/lib/memory-amq` (one root; the `news` mailbox is under it like every other) ·
-`MEMORY_SECRET_PATH` → **required, no default** · `MEMORY_AGENT_TOKENS` → empty (no agent door: `/agent/mcp` refuses everyone) · `MEMORY_IDENTITY_ENFORCE` → empty (identity mismatches logged, not refused; exactly `1` refuses) · `MEMORY_OPERATOR_DOOR` → `on` (`off` closes the secret path) · `MEMORY_EMBEDDING_MODEL` → `/opt/memory/models/voyage-4-nano` · `MEMORY_HEADS_DIR` → empty (no heads: nothing decides, items only gain `embed_fp`); when set, a directory of `<name>.head.json` + `<name>.ref.npy` readable by the memory user, loaded at start, a head trained on another embedder fingerprint is skipped with a log line
+`MEMORY_SECRET_PATH` → **required, no default** · `MEMORY_AGENT_TOKENS` → empty (no agent door: `/agent/mcp` refuses everyone) · `MEMORY_IDENTITY_ENFORCE` → empty (identity mismatches logged, not refused; exactly `1` refuses) · `MEMORY_OPERATOR_DOOR` → `on` (`off` closes the secret path) · `MEMORY_EMBEDDING_MODEL` → `/opt/memory/models/voyage-4-nano` · `MEMORY_EMBED_GPU` → empty (off: every embedding is the CPU call; the GPU path it would turn on is not in this release, so leave it unset) · `MEMORY_HEADS_DIR` → empty (no heads: nothing decides, items only gain `embed_fp` and `embed_dev`); when set, a directory of `<name>.head.json` + `<name>.ref.npy` readable by the memory user, loaded at start, a head trained on another embedder fingerprint is skipped with a log line
 (the model DIRECTORY itself, filled by `fetch-model.py --into` that path; the pinned model is the default) · `COTERIE_AGENTS_JSON` → `/etc/coterie/agents.json` ·
 `DASHBOARD_SECRET` → required only when the dashboard is installed (the server's `/dashboard/*` routes check it; the same value sits in `/etc/dashboard.env`) ·
 `NEWSTRON_SECRET` → required only when the feed fetcher is installed (the server's news endpoint
 checks it; the same value sits in the fetcher's env file) · `MEMORY_SEARCH_URL` → empty (an
-optional local web-search endpoint; unset = the tool is absent). Derived, no variable of their
+optional local web-search endpoint; unset = `web_search` answers that it is disabled). Derived, no variable of their
 own: bootstrap-history = `dirname($MEMORY_DATA_DIR)/bootstrap-history` (so it sits beside the vector
 store wherever that is, and a host whose home is elsewhere still works); the vector store's sqlite file =
 `$MEMORY_DATA_DIR/chroma.sqlite3`; the doorbell ledger any tool reads = `$CHORUSD_STATE_DIR/doorbell.log`.
@@ -156,7 +157,7 @@ Orchestrator (unit `Environment=` lines are fine here: none of these is a secret
 `CHORUSD_AMQ_ROOT` → `/var/lib/memory-amq` (listed, never read; rule 3) · `CHORUSD_STATE_DIR` →
 `/var/lib/chorusd` · `CHORUSD_SEND_KEYS_TO` → `/usr/local/bin/send-keys-to` · `CHORUSD_PANE_KEY_TOKEN_PATH` →
 `/etc/chorusd/pane-key.token` · `CHORUSD_PANE_KEY_ENABLED` → `0` (the drop-in sets `1`) ·
-`CHORUSD_FRONT_TOKEN_PATH` → `/etc/chorusd/front.token`.
+`CHORUSD_FRONT_TOKEN_PATH` → `/etc/chorusd/front.token` · `CHORUSD_HOOK_TOKENS` → empty in code (no check, and the start line says so); the rendered unit sets `/etc/chorusd/hook-tokens` · `CHORUSD_HOOK_AUTH` → empty (refuse a post without its agent's token; `report` checks and logs without refusing).
 
 Panes (`portal/install/site.env`, read when the units are rendered): `PANE_WORKDIR` → `~` (each pane's shell,
 and so Claude Code, starts in the agent's home; Claude Code keys an agent's project memory by this directory,
@@ -203,17 +204,20 @@ unit's environment): `PORTAL_ROOT` → `/srv/portal` (`PORTAL_DIR` → its `port
 also takes `DEST` → `PORTAL_ROOT`, `OWNER` → the orchestrator, `CHORUSD_UNIT` →
 `/etc/systemd/system/chorusd.service`, `CADDYFILE` → `/etc/caddy/Caddyfile`, `TMUX_CONF` → `/etc/tmux.conf`. Pane-side variables
 the autostart block uses: `NO_CLAUDE` (escape hatch), `AGENT_CLAUDE` (stops a nested shell from starting a second CLI),
-`CLAUDE_CODE_NO_FLICKER`.
+`CLAUDE_CODE_NO_FLICKER`. The hook script reads `CHORUS_HOOK_TOKEN_FILE` → `~/.config/chorus/hook.token`.
 
 Exempt from the tables: names a program other than ours defines (`PATH`, `HOME`, `USER`, `TZ`,
 git's `GIT_*`, systemd's own). Code reads every name above through `os.environ` directly, not
-through a helper that takes the name as a string, so the check below can see every read.
+through a helper that takes the name as a string, so the check below can see every read. One
+exception: `memory/embed_route.py` takes its environment as a parameter (its tests pass their own)
+and reads `MEMORY_EMBED_GPU` and the GPU path's other `MEMORY_EMBED_GPU_*` names from it; with the
+first unset the rest have no effect.
 
 ## Placeholders a stranger fills (and nothing else)
 
 `<SITE_HOSTNAME>` (Caddy site block; also `site` in `agents.json`) ·
 `<LAN_IP>` (portal `site.env`; the address Caddy serves) · `<orchestrator>` and the `coordinator` role
-(names from your roster) · the secret path segment and the two token files (generated on the
+(names from your roster) · the secret path segment and the token files (generated on the
 host by the commands in INSTALL, never typed). Everything else on this page is a default.
 
 ## Reading this page from the code

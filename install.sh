@@ -29,7 +29,7 @@ ROSTER_LIVE=/etc/coterie/agents.json
 # (2026-10-02) copied server.py alone and the service died on each start looking for heads/score.py.
 # Keep this list equal to what server.py loads beside itself at start (its spec_from_file_location calls),
 # plus tools/cosine_gate.py, which the weekly venv patching runs from /opt/memory/tools (INSTALL §7).
-MEMORY_FILES="server.py maildir.py heads/score.py tools/cosine_gate.py"
+MEMORY_FILES="server.py maildir.py embed_route.py heads/score.py tools/cosine_gate.py"
 # Registering the memory server with an agent's Claude Code, run AS the agent with the address on
 # standard input. Two things the first install walk (2026-10-02) showed about `claude mcp`:
 # - it defaults to the scope of the directory it is run in. Run from root's directory, the

@@ -1,5 +1,68 @@
 # Changes
 
+## v0.1.7
+
+- **The orchestrator's hook route needs each agent's own token** (security). Until now any local
+  account could post a Stop or a prompt for any agent: end its turn as the orchestrator sees it,
+  clear the busy mark the doorbell waits on, or flag it as stopped at its usage limit. Now each
+  agent holds a token in `~/.config/chorus/hook.token` (mode 0600), which the installer has the
+  agent make for itself, so root never holds it. The hook script sends it through a file descriptor,
+  never on a command line. The orchestrator keeps only the hashes, in `/etc/chorusd/hook-tokens`
+  (`root:<orchestrator> 0640`, named by `CHORUSD_HOOK_TOKENS` in its unit), and refuses a post that
+  does not carry its own agent's token. The UserPromptSubmit hook is now the Stop hook script with a
+  second word (`agent-stop-hook <agent> prompt`), so it carries the token too.
+  **Upgrading, in this order:**
+  1. To avoid refused prompts while the agents move over, first put
+     `Environment=CHORUSD_HOOK_AUTH=report` in a drop-in for `chorusd.service`
+     (`/etc/systemd/system/chorusd.service.d/`): the orchestrator then checks and logs
+     (`hook_unauthenticated` in the ledger, once a minute) without refusing.
+  2. Run the upgrade as usual (`setup.sh`, which runs `install.sh`). Stage 4 makes each agent's token and the list; stage 5 writes the new prompt
+     hook into each agent's `settings.json`. Stage 6's Hook & Shield scan then reports every agent's
+     changed settings, and the run stops there: `HOLD  hook-detect.service failed` (or, with the news
+     feed installed, `HOLD  hook-detect did not end in CLEAN`), then `STOPPED at stage 6`. That stop
+     is the expected one.
+  3. Approve each new hash: `sudo python3 /opt/shield/hook_baselines.py --canon
+     /home/<agent>/.claude/settings.json`, and put the `sha256:` it prints in that agent's row of
+     `/opt/shield/hook_baselines.yaml`. Then run the upgrade again to finish.
+  4. Restart each agent's Claude Code so it runs the new hook. The ledger gets one
+     `hook_authenticated` line per agent and hook as each one comes over.
+  5. Once every agent has both lines and no `hook_unauthenticated` is new, remove the drop-in and
+     restart `chorusd`; its start line then reads `hook: auth ON`.
+
+  To replace an agent's token, delete its file and run `install.sh` again. `docs/SECURITY.md`
+  describes the route as it now is.
+- **`memory_get(id, collection)`** fetches one stored item by its exact ID, with no search and no
+  embedding. It returns the item's sha256 so a caller can check what it got, and it reports an
+  unknown collection instead of creating one. `chorus_init` now names it in the
+  `full_available_via` pointer of a truncated entry. That pointer used to be a semantic search,
+  which can return a different entry than the one it points at.
+- **`memory_store` and `memory_bulk_store` refuse `collection="bootstrap"`.** Every agent boots on
+  that collection, so rows reach it only through `bootstrap_update` and `bootstrap_patch`, which
+  write history, run the drift check and record the author. **Upgrading:** if you stored into
+  bootstrap with `memory_store`, use `bootstrap_update`.
+- **`bootstrap_update` and `bootstrap_patch` compute the embedding before they write history.** On
+  a small CPU a long entry can take minutes to embed. A call that timed out during the embed used
+  to leave a history record naming a new version that was never stored; now it leaves nothing, and
+  a retry starts clean.
+- **`canary_check` works again.** In every earlier release it failed on every call once a
+  canaries file existed (`name 'yaml' is not defined`).
+- **`memory/embed_route.py`** is new and ships with the memory server, which loads it at start
+  (`install.sh` installs it). It is off by default and changes nothing: with `MEMORY_EMBED_GPU`
+  unset every embedding is the same CPU call as before. New memories and news items record the
+  device that made their vector in a metadata key, `embed_dev` (`"cpu"`); a bootstrap history
+  record carries `superseded_by_embed_dev`.
+- **The orchestrator holds a ring while someone is typing in a pane**, so a doorbell no longer
+  lands in the middle of the operator's sentence: the typing wrapper refuses while a key reached the
+  pane in the last 60 seconds, and the orchestrator asks again every 10 seconds, for up to an hour.
+  Rings to one pane are sent strictly in order.
+- **`tools/verify-mirror.sh`** takes a pairs line `@render DIR RENDERER`: the pairs under DIR, which
+  is build output, are compared against a fresh render of the checkout instead of whatever DIR last
+  held, so a stale build directory no longer reads as drift. The checkout is never written. The
+  renderer runs on a private copy with a clean environment, and a path that is absolute or has a
+  `.` or `..` segment is refused.
+- **`newstron/feeds.example.yaml`** carries the security feeds only (tiers 1 to 3). A fetch stores
+  at most the first 20 entries of a feed, a small slice of a busy research feed's day.
+
 ## v0.1.6
 
 - **The agent panes use Commit Mono**, weight 600 with bold at 700, served by the portal itself, so

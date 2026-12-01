@@ -188,6 +188,15 @@ else
   echo "STOP sudoers has no send-keys-to rule (/etc/sudoers.d/portal): chorusd cannot type; install build/sudoers.portal first" >&2
   exit 1
 fi
+# --- hook token guard: a chorusd that checks hook tokens against a list that is not there refuses
+# every Stop and prompt post, so no turn ends as the orchestrator sees it and the doorbell holds forever
+unit_hook=$(systemctl show "$(basename "$UNIT")" -p Environment --value 2>/dev/null | tr ' ' '\n' | sed -n 's/^CHORUSD_HOOK_TOKENS=//p' | tail -n 1)
+if [ -n "$unit_hook" ] && [ ! -s "$unit_hook" ]; then
+  echo "STOP chorusd's unit sets CHORUSD_HOOK_TOKENS=$unit_hook and that list is missing or empty: every hook post would be refused;" >&2
+  echo "     bash install/install-fresh.sh makes each agent's token and the list" >&2
+  exit 1
+fi
+[ -n "$unit_hook" ] && echo "OK   chorusd checks hook tokens against $unit_hook" || echo "NOTE chorusd checks no hook tokens (CHORUSD_HOOK_TOKENS unset): any local account can post for any agent"
 systemctl restart chorusd
 sleep 1
 systemctl -q is-active chorusd && echo "LIVE chorusd" || { echo "DEAD chorusd -- journalctl -u chorusd" >&2; exit 1; }

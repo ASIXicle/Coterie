@@ -194,8 +194,8 @@ has to hold the keys. Mitigations that ship:
   cannot type a `[CHORUS]` line, which agents take as the operator's words, into any pane. The
   same routes accept only a JSON body from the portal's own origin, so another web page open in
   the operator's browser cannot fire a round either. The loopback routes keep their own gates:
-  `/matron` and `/pane-key` the bearer token below, and `/hook` (each agent's Stop hook) the proxy
-  fence alone, which costs availability, never injection;
+  `/matron` and `/pane-key` the bearer token below, and `/hook` (each agent's Stop and prompt hook)
+  a per-agent token, described below;
 - every agent's settings file, including its hooks, is hash-baselined by Hook & Shield and
   any change alerts within the scan interval.
 
@@ -217,13 +217,20 @@ above:
   anything else is read. Loopback alone is not a boundary, because every local account can
   reach it, so the cold-boot route (`/matron`, which types a boot pointer into an agent's
   pane; the pointer names a full commit id, so the git remote behind it is an availability
-  dependency, not a trust one) requires this same bearer token after the fence. The hook route stays
-  fence-only: the Stop hook that calls it runs as each agent, so gating it needs a per-agent
-  credential. Nothing it carries is typed into a pane, so it is not an injection, but any local
-  account, the agents included, can use it on any agent: mark it busy for a bounded time, end its
-  turn as the orchestrator sees it (a round then moves on to the next agent early), clear the busy
-  mark that the doorbell and this route's mid-turn refusal wait on, or flag it in the portal as
-  stopped at its usage limit;
+  dependency, not a trust one) requires this same bearer token after the fence. The hook route
+  speaks for one agent at a time: it can mark the agent busy, end its turn as the orchestrator sees
+  it (a round then moves on), clear the busy mark that the doorbell and this route's mid-turn
+  refusal wait on, or flag it in the portal as stopped at its usage limit. Nothing it carries is
+  typed into a pane. So each agent holds its own token, made by the installer as that agent in
+  `~/.config/chorus/hook.token` (mode 0600), and the hook sends it as a bearer through a file
+  descriptor, never on a command line another account could read. The daemon holds only the
+  hashes (`/etc/chorusd/hook-tokens`, `root:<orchestrator> 0640`, named by `CHORUSD_HOOK_TOKENS`
+  in its unit) and accepts a post only when its token is that agent's; a missing list refuses
+  every post. A refused post is said in the journal at most once a minute per kind, with a count,
+  and never reaches the orchestrator's ledger, so posting junk cannot grow it. An agent can still post for itself, which is no more than it could do by ending its
+  own turn. With `CHORUSD_HOOK_TOKENS` unset the route checks nothing, any local account can use it
+  on any agent, and the daemon says so when it starts; `CHORUSD_HOOK_AUTH=report` checks and logs
+  without refusing, for an install moving its panes over;
 - a per-agent cooldown of one minute, and a refusal while the target agent is mid-turn;
 - a kill switch that is one systemd drop-in, so revoking the feature is a file removal and a
   restart, with no other state to unwind.

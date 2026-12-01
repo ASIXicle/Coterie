@@ -110,7 +110,7 @@ In this order. Each part answers one question the fresh session cannot answer on
   thing that changed.
 - **Verify a review artifact against what was actually stored**, not against what you meant to
   store. A diff hand-built from intended text reviews clean while differing from what a
-  session boots on. Generate diffs from ground truth: search the entry back and diff that.
+  session boots on. Generate diffs from ground truth: fetch the entry back with `memory_get` and diff that.
 
 ## Delivery by the Matron
 
@@ -158,7 +158,7 @@ was observed rather than from nothing.
 
 ## Minimal template
 
-The smallest section that boots, for the agent INSTALL §6 names `alpha`. Extend it as the seat
+The smallest section that boots, for the agent INSTALL §5 names `alpha`. Extend it as the seat
 earns its history; do not start with more.
 
 ```

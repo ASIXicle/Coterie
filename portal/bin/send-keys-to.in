@@ -3,6 +3,7 @@
 #   send-keys-to <session> <literal text>
 # Types <literal text> into tmux session <session> as one bracketed paste, then Enter. Refuses
 # control bytes (only newline and tab below 0x20; no ESC, no DEL) -- literal keys are still keys.
+# Exit 75 = held, nothing typed: someone pressed a key in the pane less than HOLD_S seconds ago.
 # Rendered from portal/bin/send-keys-to.in by install/render-agents.sh (@SESSION@ baked in),
 # installed root:root 0755 at /usr/local/bin/send-keys-to by install/deploy.sh, and named
 # in sudoers INSTEAD of tmux: `<orchestrator> ALL=(<agents>) NOPASSWD: /usr/local/bin/send-keys-to @SESSION@ *`.
@@ -42,6 +43,24 @@ if printf '%s' "$text" | LC_ALL=C /usr/bin/grep -q $'\xc2[\x80-\x9f]'; then
 fi
 bytes=${#text}
 sum=$(printf '%s' "$text" | /usr/bin/sha256sum | cut -c1-16)
+# Hold the ring while someone is typing in this pane (2026-11-14: two doorbells landed in the
+# middle of the operator's sentence in one pane). tmux stamps client_activity on each key an attached
+# client sends; send-keys from here does not move it. A key in the last HOLD_S seconds: type
+# nothing, exit 75 (EX_TEMPFAIL); chorusd keeps the ring and asks again. No client attached, an
+# unreadable answer or a time in the future (a clock step): type as before. The limit: this sees the
+# age of the last KEY, not a draft sitting in the input box, so a draft left untouched for more than
+# HOLD_S can still be typed into. Mouse and focus events from an attached client count as keys.
+HOLD_S=60
+last=$(/usr/bin/timeout 5 "$TMUX_BIN" list-clients -t "$SESSION" -F '#{client_activity}' 2>/dev/null | /usr/bin/sort -n | /usr/bin/tail -n 1 || true)
+if [[ $last =~ ^[0-9]+$ ]]; then
+  age=$(( $(/usr/bin/date +%s) - last ))
+  if [ "$age" -ge 0 ] && [ "$age" -lt "$HOLD_S" ]; then
+    "$LOGGER" -t send-keys-to -p auth.info -- \
+      "caller=${SUDO_USER:-$(id -un)} target=$(id -un) session=$SESSION bytes=$bytes sha256=$sum held: a key ${age}s ago" || true
+    echo "send-keys-to: held, a key reached the pane $age s ago" >&2
+    exit 75
+  fi
+fi
 "$LOGGER" -t send-keys-to -p auth.info -- \
   "caller=${SUDO_USER:-$(id -un)} target=$(id -un) session=$SESSION bytes=$bytes sha256=$sum" || true
 

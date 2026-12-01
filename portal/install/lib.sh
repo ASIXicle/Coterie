@@ -71,6 +71,10 @@ PORTAL_HASH_FILE=/etc/coterie/portal.hash
 # page routes answer nothing without it. root:<orchestrator> 0640, read by chorusd at start.
 # shellcheck disable=SC2034
 FRONT_TOKEN_FILE=/etc/chorusd/front.token
+# Each agent's /hook token is hashed into this list, "<agent> <sha256>" per line, root:<orchestrator> 0640;
+# chorusd checks every Stop and prompt post against it (CHORUSD_HOOK_TOKENS in its unit).
+# shellcheck disable=SC2034
+HOOK_TOKENS_FILE=/etc/chorusd/hook-tokens
 portal_user() { local u; u=$(jq -r '.operator // ""' "$cfg"); [[ $u =~ ^[a-z][a-z0-9_-]{0,31}$ ]] || u=operator; echo "$u"; }   # the roster's operator, or `operator`
 
 # valid VAR REGEX -- a host fact that reaches a sudoers, unit or Caddyfile line must match its

@@ -68,6 +68,7 @@ import time
 import pwd
 import sys
 import hmac
+import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 # systemd runs us with stdout as a pipe to journald; Python defaults to block-buffered on
@@ -229,6 +230,103 @@ def came_through_front_door(headers):
     return bool(FRONT_TOKEN) and bool(provided) and hmac.compare_digest(FRONT_TOKEN, provided)
 
 
+# /hook speaks for an agent: a Stop ends its turn as the orchestrator sees it and clears the busy mark
+# the doorbell and /pane-key wait on, a prompt marks it busy, and `limit` paints its pane blocked. Before
+# 2026-11-30 any local account could post one for any agent (adversarial pass A1, 2026-10-26). Each agent
+# now has a token in its own home (the hook script sends it), and CHORUSD_HOOK_TOKENS names a root-owned
+# list of "<agent> <sha256 of its token>" lines. Unset: no check, and the start line says so. Set: a post
+# is accepted only when its bearer hashes to its own agent's line; a missing or unreadable list refuses
+# every post. CHORUSD_HOOK_AUTH=report checks and logs but accepts, for an install moving its panes over.
+HOOK_TOKENS_PATH = os.environ.get("CHORUSD_HOOK_TOKENS", "").strip()
+HOOK_AUTH_REPORT = os.environ.get("CHORUSD_HOOK_AUTH", "").strip() == "report"
+_HOOK_TOKEN_CACHE = {"stamp": None, "map": {}, "err": None}
+_SHA256_HEX = re.compile(r"[0-9a-f]{64}")
+
+
+def _hook_tokens():
+    """agent -> sha256 hex, re-read whenever the file changes, so issuing or revoking a token needs no
+    restart. A malformed line is ignored and said once per read; a missing or unreadable file is an
+    empty map (every post refused), said once per kind of error."""
+    try:
+        st = os.stat(HOOK_TOKENS_PATH)
+    except OSError as e:
+        if _HOOK_TOKEN_CACHE["err"] != type(e).__name__:
+            print(f"[hook] can't stat {HOOK_TOKENS_PATH} ({type(e).__name__}): every /hook post is refused", flush=True)
+        _HOOK_TOKEN_CACHE.update(err=type(e).__name__, stamp=None, map={})
+        return {}
+    # ctime too: a chmod or chown that repairs an unreadable list moves only ctime
+    stamp = (st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino)
+    if stamp != _HOOK_TOKEN_CACHE["stamp"]:
+        found = {}
+        try:
+            with open(HOOK_TOKENS_PATH, encoding="utf-8") as f:
+                for n, line in enumerate(f, 1):
+                    parts = line.split()
+                    if not parts or parts[0].startswith("#"):
+                        continue
+                    if len(parts) != 2 or not _SHA256_HEX.fullmatch(parts[1]):
+                        print(f"[hook] {HOOK_TOKENS_PATH}:{n} ignored (want '<agent> <sha256 hex>')", flush=True)
+                        continue
+                    found[parts[0]] = parts[1]
+            _HOOK_TOKEN_CACHE["err"] = None
+        except OSError as e:
+            if _HOOK_TOKEN_CACHE["err"] != type(e).__name__:
+                print(f"[hook] {HOOK_TOKENS_PATH} unreadable ({type(e).__name__}): every /hook post is refused", flush=True)
+            _HOOK_TOKEN_CACHE.update(err=type(e).__name__, stamp=None, map={})   # no stamp: the next post reads again
+            return {}
+        _HOOK_TOKEN_CACHE.update(stamp=stamp, map=found)
+    return _HOOK_TOKEN_CACHE["map"]
+
+
+_HOOK_SEEN = set()          # (agent, event) with a good token since this start: one receipt each
+_HOOK_REFUSAL_LAST = {}     # (agent, event, reason) -> [last time said, posts since]
+HOOK_REFUSAL_EVERY = 60     # seconds: say a refusal kind once a minute, with the count in between
+
+
+def note_hook_auth(accepted, why, agent, event):
+    """What a checked post leaves behind. A good token: one hook_authenticated ledger line per agent and
+    event per start, a positive receipt that the hook carries its token (silence cannot tell that from a
+    hook that posted nothing). A refusal: the journal, once a minute per kind with a count, never more,
+    because a refused post needs no credential and must not grow the ledger. Report mode also puts
+    that throttled line in the ledger as hook_unauthenticated, the signal a site watches while it moves."""
+    if accepted:
+        if why == "ok" and (agent, event) not in _HOOK_SEEN:
+            _HOOK_SEEN.add((agent, event))
+            db_log("hook_authenticated", bird=agent, hook_event=event)
+        return
+    key = (agent, event, why)
+    now = time.time()
+    last = _HOOK_REFUSAL_LAST.setdefault(key, [0.0, 0])
+    last[1] += 1
+    if now - last[0] < HOOK_REFUSAL_EVERY:
+        return
+    n, last[0], last[1] = last[1], now, 0
+    verb = "accepted (report mode)" if HOOK_AUTH_REPORT else "refused"
+    print(f"[hook] {verb}: {agent} {event}: {why}" + (f" ({n} posts since the last line)" if n > 1 else ""), flush=True)
+    if HOOK_AUTH_REPORT:
+        db_log("hook_unauthenticated", bird=agent, hook_event=event, reason=why, posts=n)
+
+
+def check_hook_auth(bird, auth_header):
+    """(accepted, reason). Accepted with reason "off" when no list is configured."""
+    if not HOOK_TOKENS_PATH:
+        return True, "off"
+    tokens = _hook_tokens()
+    if _HOOK_TOKEN_CACHE["err"]:
+        return False, "token list unreadable"
+    want = tokens.get(bird) if isinstance(bird, str) else None
+    if not want:
+        return False, "no token listed for this agent"
+    if not isinstance(auth_header, str) or not auth_header.startswith("Bearer "):
+        return False, "no bearer token"
+    provided = auth_header[7:].strip().encode()
+    if not provided:
+        return False, "no bearer token"
+    if not hmac.compare_digest(hashlib.sha256(provided).hexdigest(), want):
+        return False, "token is not this agent's"
+    return True, "ok"
+
+
 def check_pane_key_auth(auth_header):
     """Constant-time bearer-token compare. Empty stored token = always False."""
     if not PANE_KEY_TOKEN:
@@ -366,6 +464,17 @@ SESSION = "agent"  # overwritten from the roster's "session" by load_birds
 _pane_key_last = {}   # bird -> unix-ts of last successful /pane-key (cooldown state)
 
 
+class PaneBusy(RuntimeError):
+    """The wrapper typed nothing: someone pressed a key in the pane moments ago (exit 75)."""
+
+
+SEND_HOLD_POLL = 10     # seconds between asks while a pane is busy with a typist
+SEND_HOLD_MAX = 3600    # then give up as unreachable (a ring held an hour is stale anyway)
+SEND_PANE_GAP = 1.0     # seconds between two sends to one pane (the wrapper's paste-then-Enter is ~0.4 s)
+_send_cv = threading.Condition()
+_send_turn = {}         # bird -> [next ticket, ticket now typing]: one send per pane at a time, in order
+
+
 def tmux_type(bird, text):
     """Type text + Enter into the bird's pane through the sudoers-granted wrapper and nothing
     else (cutover item 11: the rule names /usr/local/bin/send-keys-to, two arguments, literal
@@ -375,6 +484,8 @@ def tmux_type(bird, text):
     if not os.path.exists(WRAPPER):
         raise RuntimeError(f"send-keys-to wrapper missing at {WRAPPER}")
     r = subprocess.run(pre + [WRAPPER, SESSION, text], capture_output=True, text=True, timeout=40)
+    if r.returncode == 75:
+        raise PaneBusy((r.stderr or "").strip()[:160])
     if r.returncode != 0:
         raise RuntimeError(f"send-keys-to failed ({r.returncode}): {(r.stderr or '').strip()[:160]}")
 
@@ -383,16 +494,42 @@ def send_async(bird, text, delay=0):
     def run():
         if delay:
             time.sleep(delay)
+        # Sends to one pane go strictly one after another, in the order they got here: a hold can
+        # gather several (a ring, a /matron prompt, a chorus prompt), and released together two
+        # could interleave paste, paste, Enter, Enter into one submit (found in review, 2026-11-14).
+        with _send_cv:
+            turn = _send_turn.setdefault(bird, [0, 0])
+            ticket = turn[0]
+            turn[0] += 1
+            while turn[1] != ticket:
+                _send_cv.wait()
+        held = 0
         try:
-            tmux_type(bird, text)
+            while True:
+                try:
+                    tmux_type(bird, text)
+                    break
+                except PaneBusy:
+                    if not held:
+                        with lock:
+                            db_log("held", bird=bird, reason="typing")
+                    if held >= SEND_HOLD_MAX:
+                        raise RuntimeError(f"held {held} s: the pane never went quiet")
+                    time.sleep(SEND_HOLD_POLL)
+                    held += SEND_HOLD_POLL
             with lock:
                 log(f"fired -> {bird} via=wrapper")
-                db_log("sent", bird=bird, via="wrapper", bytes=len(text))
+                db_log("sent", bird=bird, via="wrapper", bytes=len(text), **({"held": held} if held else {}))
         except Exception as e:
             with lock:
                 log(f"SEND FAILED {bird}: {e}")
                 db_log("send-failed", bird=bird, error=str(e)[:120])
             bird_done(bird, note="unreachable")
+        finally:
+            time.sleep(SEND_PANE_GAP)
+            with _send_cv:
+                turn[1] += 1
+                _send_cv.notify_all()
     threading.Thread(target=run, daemon=True).start()
 
 
@@ -953,6 +1090,10 @@ class Handler(BaseHTTPRequestHandler):
             b = body.get("bird")
             cid = body.get("cid") or None
             ev = body.get("event") or "stop"
+            accepted, why = check_hook_auth(b, self.headers.get("Authorization", ""))
+            note_hook_auth(accepted, why, b if b in ALL_BIRDS else "?", ev if ev in ("stop", "prompt") else "?")
+            if not accepted and not HOOK_AUTH_REPORT:
+                return self._json(403, {"error": "hook token missing or not this agent's"})
             if b in ALL_BIRDS:
                 if ev == "prompt":       # UserPromptSubmit: a turn is starting
                     with lock:
@@ -1072,4 +1213,11 @@ if __name__ == "__main__":
         print(f"pane-key: enabled=True token={tail}")
     else:
         print(f"pane-key: enabled=False (set CHORUSD_PANE_KEY_ENABLED=1 to enable)")
+    if not HOOK_TOKENS_PATH:
+        print("hook: auth OFF (CHORUSD_HOOK_TOKENS unset) -- any local account can post a Stop or prompt for any agent")
+    else:
+        n = len(_hook_tokens())
+        tail = "" if n or HOOK_AUTH_REPORT else " -- every post refused"
+        print(f"hook: auth {'REPORT (checked and logged, accepted)' if HOOK_AUTH_REPORT else 'ON'}; "
+              f"{n} agent token(s) in {HOOK_TOKENS_PATH}{tail}")
     ThreadingHTTPServer((HOST, PORT), Handler).serve_forever()

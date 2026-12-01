@@ -32,9 +32,38 @@
 # A limit is only CURRENT if no ordinary assistant turn has landed after it -- the
 # transcript keeps every past limit forever, and an hour-old one must not mark a
 # working pane blocked.
+#
+# The same script is the UserPromptSubmit hook: `@STOP_HOOK_NAME@ <agent> prompt` posts
+# {"event":"prompt"} so the doorbell holds its ring until the turn's Stop.
+#
+# Each post carries the agent's own token as a bearer (since 2026-11-30): the file
+# ~/.config/chorus/hook.token, readable only by the agent and made by the installer, whose
+# sha256 the orchestrator holds. Without it any local account could end any agent's turn.
+# The header reaches curl through a file descriptor, never argv, which every account on the
+# host can read. No token file: the post goes without one, as before, and an orchestrator
+# that checks tokens refuses it.
 set -u
-BIRD=${1:?usage: @STOP_HOOK_NAME@ <agent>}
+BIRD=${1:?usage: @STOP_HOOK_NAME@ <agent> [prompt]}
+EVENT=${2:-stop}
 ENDPOINT=http://127.0.0.1:@PORT@/hook
+TOKEN_FILE=${CHORUS_HOOK_TOKEN_FILE:-${HOME:-}/.config/chorus/hook.token}
+token=""
+[ -r "$TOKEN_FILE" ] && token=$(head -c 256 "$TOKEN_FILE" 2>/dev/null | tr -d '[:space:]')
+
+post() {   # post JSON: to the orchestrator, with the bearer when there is one
+    if [ -n "$token" ]; then
+        curl -sm 3 -X POST -H 'Content-Type: application/json' \
+            -H @<(printf 'Authorization: Bearer %s\n' "$token") -d "$1" "$ENDPOINT" >/dev/null 2>&1 || true
+    else
+        curl -sm 3 -X POST -H 'Content-Type: application/json' -d "$1" "$ENDPOINT" >/dev/null 2>&1 || true
+    fi
+}
+
+if [ "$EVENT" = prompt ]; then
+    cat >/dev/null   # Claude Code writes the prompt's JSON here; nothing in it is needed
+    post "$(jq -nc --arg b "$BIRD" '{bird:$b, event:"prompt"}')"
+    exit 0
+fi
 
 json=$(cat)
 t=$(printf %s "$json" | jq -r '.transcript_path // empty' 2>/dev/null)
@@ -60,5 +89,5 @@ fi
 
 payload=$(jq -nc --arg b "$BIRD" --arg c "$cid" --arg l "$limit" \
     '{bird:$b, cid:$c} + (if $l == "" then {} else {limit:$l} end)')
-curl -sm 3 -X POST -H 'Content-Type: application/json' -d "$payload" "$ENDPOINT" >/dev/null 2>&1 || true
+post "$payload"
 exit 0

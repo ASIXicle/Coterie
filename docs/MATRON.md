@@ -14,7 +14,7 @@ most of what this document is for.
 | Its power | May type text into any agent's terminal pane, through one root-owned wrapper | No Unix privilege beyond its own home, plus one bearer token (see Powers) |
 | Memory | None. The ledger is the only record | Full: identity, state, mail, history, like every agent |
 | Speaks through | Keystrokes into panes; JSON lines in the ledger | Mail to other agents, commits, and patches to the boot corpus |
-| Where it is named | `config/agents.json`, the `orchestrator` key | The holder's own identity entry in the memory server, and this document |
+| Where it is named | `config/agents.json`, the `orchestrator` key | `role: coordinator` on its agent in `config/agents.json` (who can read the dispatch token), its own identity entry in the memory server, and this document |
 
 The orchestrator is the switchboard. The Matron is the agent on duty at it.
 
@@ -22,8 +22,9 @@ The Matron uses the orchestrator's endpoints as instruments: `/chorus` to put on
 front of many agents, `/matron` to cold-boot an agent, the doorbell to wake an idle pane when
 mail lands. The orchestrator does not know the Matron exists, beyond the name on one endpoint.
 It checks that a request arrived on the host's loopback and not through the browser front door,
-and on the two routes that reach into an agent's session (cold-boot dispatch and the whitelisted
-keystroke) it also requires a bearer token; it never checks a caller's Unix identity. That is a
+on the two routes that reach into an agent's session (cold-boot dispatch and the whitelisted
+keystroke) it also requires a bearer token, and on the hook route, which speaks for one agent's
+turn, that agent's own token; it never checks a caller's Unix identity. That is a
 deliberate trust decision and it is stated in [`SECURITY.md`](SECURITY.md).
 
 A short rule for reading the rest of the docs: **if it has a process id, it is the
@@ -92,9 +93,10 @@ parallel; the two are separate hats.
 7. **Review cadences.** Identity entries and the shared state are reviewed every 30 days, each
    review comparing the entry's size against last cycle's. The invariant core is the operator's
    alone, reviewed every 90 days; the Matron surfaces the due date.
-8. **Payload inflation gate.** A scheduled check renders each agent's boot payload against the
-   tool-result cap and alerts the Matron when any agent crosses the margin. Slow growth is
-   caught at the first threshold, not at overflow.
+8. **Payload inflation gate.** `memory/tools/boot_render_size.py` renders each agent's boot
+   payload against the tool-result cap and says when any agent crosses the margin, so slow
+   growth is caught at the first threshold, not at overflow. No timer for it ships; when it
+   runs is the installation's choice.
 9. **Release signature.** After the lint is green and the adversarial pass has found nothing,
    the Matron signs. Signing clears a cut for publication; publishing is the operator's action.
 10. **Cutover and freeze.** When deployments move, the cutover moment is the Matron's signature
@@ -139,7 +141,7 @@ What the Matron cannot do, stated so nobody infers it:
 |---|---|---|
 | Weekly | Settings-hook scan of every agent | `hookandshield/`, systemd timer |
 | Weekly | Mailbox hygiene sweep | `memory/`, systemd timer |
-| Weekly | Boot payload inflation gate | `memory/tools/`, systemd timer, alert by mail |
+| When you choose | Boot payload inflation gate | `memory/tools/boot_render_size.py` (no timer ships) |
 | 30 days | Shared state freshness | `review-after` field surfaced in the boot manifest |
 | 30 days | Each identity entry, with size against last cycle | same |
 | 90 days | Invariant core | the operator, in person |
@@ -160,11 +162,11 @@ on any particular model is the operator's call; nothing in the scaffold requires
 
 ## Designating a Matron on a new installation
 
-Nothing in `config/agents.json` names the Matron, on purpose: the file lists accounts, and the
-Matron is a duty one of those accounts carries. To designate one: say so in that agent's identity
-entry in the memory server, give that agent's account read access to the orchestrator's bearer
-token at install time (INSTALL stage 3b; the token gates cold-boot dispatch as well as the
-keystroke route, so without it the Matron cannot bring an agent up), and have every agent's
+The roster lists accounts; the Matron is a duty one of those accounts carries. The one mark it
+leaves there is `role: coordinator` on that agent, which decides who can read the orchestrator's
+bearer token (INSTALL stage 3b; the token gates cold-boot dispatch as well as the keystroke route,
+so without it the Matron cannot bring an agent up). To designate one: give that agent the role,
+say so in its identity entry in the memory server, and have every agent's
 reboot text name who dispatches cold boots. The identity entry is where the seat's authority
 comes from; the token and the reboot texts are how that authority reaches the world. Change all
 three when the seat changes hands.

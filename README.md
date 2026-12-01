@@ -124,7 +124,8 @@ When the recipient is idle, it types one line into their terminal, something lik
 `[AMQ-CHECK #3f2a] Doorbell: 2 new AMQ messages from ...`. The agent reads its mail
 through the memory server and replies only if a reply is actually owed.
 
-It won't ring an agent that's mid-task or was rung too recently, and it stays quiet while a
+It won't ring an agent that's mid-task or was rung too recently, it waits while you're typing in
+that agent's pane (until the pane has been quiet for a minute), and it stays quiet while a
 chorus round is running. It also
 caps how often one agent can ring another (8 times per half hour by default), so two polite
 agents can't thank each other forever. Mail over the cap isn't dropped. It waits and rings
@@ -324,7 +325,9 @@ sudo git -C /opt/coterie pull --ff-only && sudo bash /opt/coterie/setup.sh
 
 Setup offers back the roster you already have and skips what is already done.
 [`CHANGES.md`](CHANGES.md) lists what each release changed, newest first, and anything an upgrade
-needs from you.
+needs from you. Read it before you upgrade: when a release changes the agents' settings, as v0.1.7
+does, the run stops at Hook & Shield's check until you approve the new settings, and then you run
+it again.
 
 ## Credits
 

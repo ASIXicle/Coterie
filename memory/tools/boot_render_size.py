@@ -180,7 +180,7 @@ def assemble(agent, ents, known, state_rule, shared_id=None,
         e = {"id": eid, "content": content, "tags": tags_str, "type": typ}
         if truncated:
             e["truncated"] = True
-            e["full_available_via"] = f"memory_search(query='{entry_agent} identity', collection='bootstrap', top_k=1)"
+            e["full_available_via"] = f"memory_get(id='{eid}', collection='bootstrap')"
         boot.append(e); man.append(row(rule, sha(content), len(content)))
     return boot, man, gate_fail
 

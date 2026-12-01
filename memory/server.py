@@ -29,6 +29,7 @@ import asyncio
 sys.stdout.reconfigure(line_buffering=True)
 
 import chromadb
+import yaml   # canary_check reads canaries.yaml; dropped by 14ee529 (2026-09-25), so canary_check failed from then to 11-30
 from chromadb.config import Settings as ChromaSettings
 from sentence_transformers import SentenceTransformer
 from mcp.server.mcpserver import Context, MCPServer
@@ -84,6 +85,14 @@ EMBEDDING_TRUNCATE_DIM = 1024
 embedder = SentenceTransformer(EMBEDDING_MODEL, trust_remote_code=True, truncate_dim=EMBEDDING_TRUNCATE_DIM)
 EMBEDDING_DIM = embedder.get_sentence_embedding_dimension()
 print(f"[persMEM] Embedding dim: {EMBEDDING_DIM}")
+# GPU embedding route: off unless MEMORY_EMBED_GPU=1, and then
+# every failure falls back to `embedder` above. Loaded from beside this file like heads/score.py and maildir.py.
+_route_spec = importlib.util.spec_from_file_location("memory_embed_route", os.path.join(SERVER_DIR, "embed_route.py"))
+embed_route = importlib.util.module_from_spec(_route_spec)
+_route_spec.loader.exec_module(embed_route)
+EMBED_ROUTE = embed_route.Route(embedder, log=print)
+EMBED_ROUTE.start()
+print(f"[persMEM] GPU embedding route: {EMBED_ROUTE.status()['state']}")
 
 # Heads (heads/README.md): typed questions answered from each item's vector as it is stored.
 # Every item stored through memory_store, memory_bulk_store, news_store and the AMQ auto-store
@@ -330,22 +339,37 @@ def get_or_create_collection(name: str):
     )
 
 
+class Embedded(list):
+    """embed()'s result: a list of vectors, as before, plus `.devs` ("gpu" / "cpu" per text)."""
+    devs: list
+
+
 def embed(texts: list[str], mode: str = "document") -> list[list[float]]:
-    """Embed texts with Voyage 4 nano prompt names (document for storage, query for retrieval)."""
-    return embedder.encode(texts, prompt_name=mode, show_progress_bar=False).tolist()
+    """Embed texts with Voyage 4 nano prompt names (document for storage, query for retrieval). With the GPU route
+    off this is exactly the old call (one embedder.encode over all texts)."""
+    vecs, devs = EMBED_ROUTE.embed(texts, mode)
+    out = Embedded(vecs)
+    out.devs = devs
+    return out
+
+
+def embed_dev(embedding, i: int = 0) -> str:
+    """The device that made embedding[i] ("gpu" / "cpu"); "unknown" if the result carries none."""
+    devs = getattr(embedding, "devs", None)
+    return devs[i] if devs else "unknown"
 
 HEAD_FAILURES: dict[str, int] = {}
 
 
-def stored_extras(collection: str, vector) -> tuple[dict, dict]:
-    """What a stored item's metadata gains (the embedder fingerprint, and each applicable head's
+def stored_extras(collection: str, vector, dev: str) -> tuple[dict, dict]:
+    """What a stored item's metadata gains (the embedder fingerprint, the device that made the vector, and each applicable head's
     answer: "" when the head did not decide), plus the heads' answers for the caller's response.
     The bootstrap collection gets neither. A head that fails is left out and never fails the store;
     at its third failure it is disabled until the next restart, so a broken head logs three lines,
     not one per store."""
     if collection == "bootstrap":
         return {}, {}
-    meta, answers = {"embed_fp": EMBED_FP_ID}, {}
+    meta, answers = {"embed_fp": EMBED_FP_ID, "embed_dev": dev}, {}
     for name, head in list(HEADS.items()):
         if head.collections and collection not in head.collections:
             continue
@@ -575,6 +599,14 @@ async def memory_store(
                   Must be an agent on the roster. Empty = every boot of the
                   handoff's project (the old behaviour).
     """
+    if collection == "bootstrap":
+        return json.dumps({
+            "status": "rejected",
+            "reason": "the bootstrap collection is written only through bootstrap_update "
+                      "and bootstrap_patch (history, drift check, author); chorus_init "
+                      "ships every bootstrap row to every agent.",
+            "collection": collection,
+        })
     who = _caller(ctx)
     recipient, recipient_error = _handoff_recipient(memory_type, to_agent, FLOCK_AGENTS)
     if recipient_error:
@@ -616,7 +648,7 @@ async def memory_store(
     }
     if who and who != "operator":
         metadata["author"] = who
-    extras, head_answers = stored_extras(collection, embedding[0])
+    extras, head_answers = stored_extras(collection, embedding[0], embed_dev(embedding))
     metadata.update(extras)
     if recipient:
         metadata["to_agent"] = recipient
@@ -825,7 +857,7 @@ async def news_store(
         "stored_at": now,
         "char_count": len(content),
     }
-    extras, head_answers = stored_extras("news", embedding[0])
+    extras, head_answers = stored_extras("news", embedding[0], embed_dev(embedding))
     metadata.update(extras)
 
     await asyncio.to_thread(
@@ -940,6 +972,39 @@ async def memory_search(
         "ghosts_skipped": ghosts,
         "results": chunks,
     })
+
+
+@mcp.tool()
+async def memory_get(id: str, collection: str = DEFAULT_COLLECTION) -> str:
+    """
+    Fetch one stored item by its exact ID: no search, no embedding.
+
+    Use it when you already have an ID: the mem-… IDs boot blocks and handoffs cite, or the
+    full_available_via pointer chorus_init gives for a truncated bootstrap entry. Read-only;
+    an unknown collection is reported, never created.
+
+    Args:
+        id: The item ID (e.g. 'mem-bf84ce0ba6a30260', 'state-alpha').
+        collection: ChromaDB collection name. Default: 'memories'.
+    """
+    try:
+        coll = await asyncio.to_thread(chroma_client.get_collection, collection)
+    except Exception:
+        return json.dumps({"status": "not_found", "reason": "no such collection",
+                           "id": id, "collection": collection})
+    got = await asyncio.to_thread(coll.get, ids=[id], include=["documents", "metadatas"])
+    if not got["ids"] or got["documents"][0] is None or got["metadatas"][0] is None:
+        return json.dumps({"status": "not_found", "id": id, "collection": collection})
+    content, meta = got["documents"][0], got["metadatas"][0]
+    out = {
+        "status": "ok", "id": id, "collection": collection, "content": content,
+        "metadata": meta, "stored_sha256": hashlib.sha256(content.encode()).hexdigest(),
+        "superseded": meta.get("status", "active") == "superseded",
+    }
+    if out["superseded"]:
+        out["superseded_by"] = meta.get("superseded_by", "")
+        out["retraction_reason"] = meta.get("retraction_reason", "")
+    return json.dumps(out)
 
 
 @mcp.tool()
@@ -1261,7 +1326,7 @@ async def dashboard_collections(request: Request):
     return JSONResponse({
         "collections": await asyncio.to_thread(_counts),
         "model": os.path.basename(EMBEDDING_MODEL.rstrip("/")),
-        "embed_fp": EMBED_FP_ID, "server_commit": SERVER_COMMIT[:12],
+        "embed_fp": EMBED_FP_ID, "embed_gpu": EMBED_ROUTE.status(), "server_commit": SERVER_COMMIT[:12],
         "maildir_problems": maildir.problems(),
     })
 
@@ -1544,6 +1609,14 @@ async def memory_bulk_store(
         project: Project name applied to all chunks.
         collection: ChromaDB collection name.
     """
+    if collection == "bootstrap":
+        return json.dumps({
+            "status": "rejected",
+            "reason": "the bootstrap collection is written only through bootstrap_update "
+                      "and bootstrap_patch (history, drift check, author); chorus_init "
+                      "ships every bootstrap row to every agent.",
+            "collection": collection,
+        })
     try:
         chunk_list = json.loads(chunks)
     except json.JSONDecodeError as e:
@@ -1578,8 +1651,8 @@ async def memory_bulk_store(
         return json.dumps({"error": "No non-empty chunks provided"})
 
     embeddings = await asyncio.to_thread(embed, documents)
-    for meta, vector in zip(metadatas, embeddings):
-        meta.update(stored_extras(collection, vector)[0])
+    for i, (meta, vector) in enumerate(zip(metadatas, embeddings)):
+        meta.update(stored_extras(collection, vector, embed_dev(embeddings, i))[0])
 
     await asyncio.to_thread(
         coll.add,
@@ -2195,7 +2268,7 @@ async def _amq_deliver(from_agent: str, to_agent: str, body: str, subject: str =
             }
             mem_coll = get_or_create_collection("memories")
             auto_embedding = await asyncio.to_thread(embed, [auto_content])
-            auto_meta.update(stored_extras("memories", auto_embedding[0])[0])
+            auto_meta.update(stored_extras("memories", auto_embedding[0], embed_dev(auto_embedding))[0])
             await asyncio.to_thread(
                 mem_coll.add,
                 ids=[auto_id],
@@ -2714,17 +2787,11 @@ def _build_bootstrap_and_manifest(
         }
         if truncated:
             entry["truncated"] = True
-            # The pointer names the
-            # entry type dynamically (state entries point at state, not
-            # identity) and includes `include_superseded=False` so a reader
-            # following the pointer on a retired identity doesn't get the
-            # retired body back via top_k=1 default.
-            include_super = "False" if status == "retired" else "True"
-            entry["full_available_via"] = (
-                f"memory_search(query='{entry_agent} {entry_type}', "
-                f"collection='bootstrap', top_k=1, "
-                f"include_superseded={include_super})"
-            )
+            # An exact fetch by ID (memory_get, 2026-11-29). The old pointer was a
+            # semantic search ('<agent> <type>', top_k=1) and on live vectors it
+            # returned the wrong row: a search for one agent's identity found another agent's
+            # state row (seen on a live store, 2026-11-29).
+            entry["full_available_via"] = f"memory_get(id='{bid}', collection='bootstrap')"
         bootstrap_entries.append(entry)
         row = _manifest_row(rule, shipped_sha256, len(content))
         if lane is not None:
@@ -3207,6 +3274,7 @@ def _bootstrap_history_write(
     now_iso: str,
     patch_set: list[dict] | None = None,
     expected_after_sha256: str = "",
+    new_embed_dev: str = "",
 ) -> tuple[bool, str, dict]:
     """Write the pre-image of a bootstrap entry to history atomically.
 
@@ -3251,6 +3319,8 @@ def _bootstrap_history_write(
         sidecar["patch_set"] = patch_set
     if expected_after_sha256:
         sidecar["expected_after_sha256"] = expected_after_sha256
+    if new_embed_dev:  # the device that made the superseding version's vector (MOTION.md design 8)
+        sidecar["superseded_by_embed_dev"] = new_embed_dev
     md_tmp = None
     json_tmp = None
     try:
@@ -3479,6 +3549,7 @@ async def _bootstrap_update_locked(
     # --- SAFEGUARD 2b: history write (item 1 from 2026-09-04 CHORUS) ---
     history_info = None
     history_skipped_flag = False
+    embedding = None
     if existing["ids"]:  # only supersede if there is a previous version
         if skip_history:
             if not reason or not reason.strip():
@@ -3503,6 +3574,10 @@ async def _bootstrap_update_locked(
             # legacy call. Post-migration these should become required.
             hist_reason = reason.strip() if reason else "bootstrap_update via legacy caller (no reason provided)"
             hist_author = author.strip() if author else "unknown"
+            # Embed BEFORE the history write (2026-11-29). The embed is the slow step
+            # (minutes for a long row on a small CPU). A call aborted during it used to
+            # leave a history record with no upsert (seen in practice).
+            embedding = await asyncio.to_thread(embed, [content])
             ok, err, info = _bootstrap_history_write(
                 entry_id=entry_id,
                 old_content=old_content,
@@ -3511,6 +3586,7 @@ async def _bootstrap_update_locked(
                 reason=hist_reason,
                 author=hist_author,
                 now_iso=now,
+                new_embed_dev=embed_dev(embedding),
             )
             if not ok:
                 return json.dumps({
@@ -3544,8 +3620,9 @@ async def _bootstrap_update_locked(
         metadata["diff_summary"] = json.dumps(drift)
         metadata["drift_flagged"] = drift["flagged"]
 
-    # Perform the update
-    embedding = await asyncio.to_thread(embed, [content])
+    # Perform the update (the history path embedded already, before its write)
+    if embedding is None:
+        embedding = await asyncio.to_thread(embed, [content])
     try:
         await asyncio.to_thread(
             coll.upsert,
@@ -3588,6 +3665,7 @@ async def _bootstrap_update_locked(
             }
             mem_coll = get_or_create_collection("memories")
             flag_embedding = await asyncio.to_thread(embed, [flag_content])
+            flag_meta["embed_dev"] = embed_dev(flag_embedding)  # outside stored_extras (no heads), still traceable
             await asyncio.to_thread(
                 mem_coll.add,
                 ids=[flag_id],
@@ -3951,6 +4029,10 @@ async def _bootstrap_patch_locked(
     # --- Drift summary (informational at patch scale, still runs) ---
     drift = _compute_drift_summary(old_content, post_image)
 
+    # --- Embed BEFORE the history write (2026-11-29): the slow step goes first, so a
+    # call aborted during it leaves nothing behind (seen in practice). ---
+    embedding = await asyncio.to_thread(embed, [post_image])
+
     # --- Step 4: history write (with patch_set + expected_after_sha256) ---
     ok, err, history_info = _bootstrap_history_write(
         entry_id=entry_id,
@@ -3960,6 +4042,7 @@ async def _bootstrap_patch_locked(
         reason=reason,
         author=author,
         now_iso=now,
+        new_embed_dev=embed_dev(embedding),
         patch_set=extra["patches_as_applied"],
         expected_after_sha256=expected_after_sha256,
     )
@@ -4002,8 +4085,7 @@ async def _bootstrap_patch_locked(
         metadata["diff_summary"] = json.dumps(drift)
         metadata["drift_flagged"] = drift["flagged"]
 
-    # --- Step 5: upsert ---
-    embedding = await asyncio.to_thread(embed, [post_image])
+    # --- Step 5: upsert (embedded above, before the history write) ---
     try:
         await asyncio.to_thread(
             coll.upsert,
@@ -4040,6 +4122,7 @@ async def _bootstrap_patch_locked(
             }
             mem_coll = get_or_create_collection("memories")
             flag_embedding = await asyncio.to_thread(embed, [flag_content])
+            flag_meta["embed_dev"] = embed_dev(flag_embedding)  # outside stored_extras (no heads), still traceable
             await asyncio.to_thread(
                 mem_coll.add, ids=[flag_id], embeddings=flag_embedding,
                 documents=[flag_content], metadatas=[flag_meta],
@@ -4340,6 +4423,7 @@ async def canary_check() -> str:
         }
         mem_coll = get_or_create_collection("memories")
         run_emb = await asyncio.to_thread(embed, [run_content])
+        run_meta["embed_dev"] = embed_dev(run_emb)  # outside stored_extras (no heads), still traceable
         await asyncio.to_thread(
             mem_coll.add, ids=[run_id], embeddings=run_emb,
             documents=[run_content], metadatas=[run_meta],
@@ -4348,6 +4432,7 @@ async def canary_check() -> str:
     except Exception as e:
         summary["store_error"] = str(e)
 
+    summary["embed_gpu"] = EMBED_ROUTE.status()  # MOTION.md design 5: the GPU route's state, strikes, last reason
     return json.dumps({"summary": summary, "results": results})
 
 

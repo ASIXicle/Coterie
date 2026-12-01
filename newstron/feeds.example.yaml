@@ -17,6 +17,9 @@
 #       (NEWSTRON_DIGEST_HEAD), its "yes" pulls items from tiers 2-9 into the
 #       security section.
 #
+# This example carries no tier-4 feed. A fetch stores at most the first 20 entries of a feed
+# (MAX_ITEMS_PER_FEED in the fetcher), a small slice of a busy research feed's day.
+#
 # Before adding a feed, check that the URL answers (`curl -sI URL | head`) and
 # that feedparser parses it.
 
@@ -73,15 +76,3 @@ feeds:
     url: https://github.com/modelcontextprotocol/python-sdk/releases.atom
     tier: 3
     keywords: []
-
-  # -- Tier 4: research --
-
-  - name: arxiv-cs-ma
-    url: https://export.arxiv.org/rss/cs.MA
-    tier: 4
-    keywords: []  # multi-agent systems: a slow feed, take everything
-
-  - name: arxiv-cs-ai
-    url: https://export.arxiv.org/rss/cs.AI
-    tier: 4
-    keywords: [agent, memory, coordination, multi-agent, mcp, llm]

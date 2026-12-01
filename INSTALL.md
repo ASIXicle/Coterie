@@ -7,8 +7,8 @@ waiting on package downloads and the embedding model.
 
 > **Status of this document.** The scaffold was extracted from a running private deployment.
 > Every stage below runs from files in this tree, and `install.sh` runs them in this order; the
-> pass lines are the ones it checks. One piece of the private deployment is not here yet: the
-> memory server's backup timer (section 8, check 5).
+> pass lines are the ones it checks. Backups of the memory server's state (`/var/lib/memory`) are
+> the host's: a filesystem snapshot, or a copy by your own means.
 
 **The one rule:** every agent name, Unix user, tmux session, pane socket and home path is read
 from `config/agents.json`. You edit that file once. No script or unit file carries a name.
@@ -71,7 +71,9 @@ path if you cloned elsewhere) and run the setup again:
 sudo git -C /opt/coterie pull --ff-only && sudo bash /opt/coterie/setup.sh
 ```
 
-It offers your roster back, skips what is already done and puts the new files in place.
+It offers your roster back, skips what is already done and puts the new files in place. When a
+release changes the agents' settings files, Hook & Shield's scan in stage 6 reports them and the
+run stops there until you approve the new hashes; `CHANGES.md` says when (v0.1.7 does) and how.
 [`CHANGES.md`](CHANGES.md) lists what each release changed, newest first, and says when an upgrade
 needs a step of yours, such as a Caddyfile you merged the portal into by hand.
 
@@ -192,7 +194,7 @@ shows `amq-poll` and `amq-read`.
 What stage 3 puts on the host:
 
 - `/opt/memory`, `root:root 0755`: the virtualenv, `server.py` and the files it loads from beside
-  itself (`maildir.py`, `heads/score.py`), and `VERSION` (the commit of this tree, so the server can
+  itself (`maildir.py`, `embed_route.py`, `heads/score.py`), and `VERSION` (the commit of this tree, so the server can
   say which build it is). Root-owned, so the service cannot rewrite its own code.
 - The virtualenv: first a hash-pinned pip (`memory/pip-bootstrap.txt`; the distribution's bundled
   pip can carry known advisories), then torch alone, from PyTorch's CPU index, then
@@ -256,8 +258,8 @@ Caddy, in that group, can. The unit's `UMask=0007` is for the socket; the shell 
 `umask 022`. `ttyd -O` refuses a websocket whose Origin is not the page's own. Where to change it:
 `render-agents.sh` (the ttyd units); `PANE_WORKDIR` and `PANE_PROXY_GROUP` in `site.env`.
 
-**Pass line:** `LIVE alpha (pane on /run/coterie-panes/alpha/pane.sock; directory 2750 caddy)` for
-every agent. By hand: `sudo curl -s -o /dev/null -w '%{http_code}\n' --unix-socket
+**Pass line:** `LIVE alpha (pane on /run/coterie-panes/alpha/pane.sock; directory 2750 caddy; refused
+to N other account(s))` for every agent. By hand: `sudo curl -s -o /dev/null -w '%{http_code}\n' --unix-socket
 /run/coterie-panes/alpha/pane.sock http://localhost/term/alpha/` prints `200`, and
 `stat -c '%a %G' /run/coterie-panes/alpha` prints `2750 caddy`.
 
@@ -302,13 +304,17 @@ which tells the orchestrator a turn ended); the sudoers rule `/etc/sudoers.d/por
 checked with `visudo -cf` before it is put in place, because a file sudo cannot parse breaks sudo);
 `/etc/tmux.conf` (a file that was there before is kept once as `.pre-portal`); the login block in
 each agent's profile, written as the agent between two marker lines, which starts Claude Code in
-the pane; and `chorusd.service`. The page's routes need the front door's secret (stage 2); the
-host's own callers keep theirs: `/hook` (the Stop hook), `/matron` and `/pane-key` (the dispatch
-token, next). Where to change it: `install-fresh.sh`; `render-agents.sh` (the unit, the sudoers
+the pane; each agent's hook token, which the agent makes for itself in
+`~/.config/chorus/hook.token` (`0600`; root never holds it), and their hashes in
+`/etc/chorusd/hook-tokens` (`root:<orchestrator> 0640`); and `chorusd.service`. The page's routes
+need the front door's secret (stage 2); the host's own callers keep theirs: `/hook` (the Stop and
+prompt hooks, each with its own agent's token), `/matron` and `/pane-key` (the dispatch token,
+next). Where to change it: `install-fresh.sh`; `render-agents.sh` (the unit, the sudoers
 rule, the login block, the Stop hook object); `portal/chorus/chorusd.py`.
 
 **Pass line:** `LIVE chorusd (127.0.0.1:8766)`; `curl -s http://127.0.0.1:8766/agents` lists your
-agents in roster order.
+agents in roster order; `journalctl -u chorusd | grep 'hook: auth'` ends `hook: auth ON; N agent
+token(s) in /etc/chorusd/hook-tokens`, N your enabled agents.
 
 **Stage 3b — the dispatch token.** One token, read at start from
 `/etc/chorusd/pane-key.token` (`<orchestrator>:<coordinator> 0640`, created under umask 077 so it is never readable by
@@ -474,7 +480,7 @@ sudo systemctl enable --now newstron-fetch.timer newstron-digest.timer newstron-
 for _ in $(seq 1 90); do curl -s -o /dev/null --max-time 2 http://127.0.0.1:8765/ && break; sleep 1; done
 sudo systemctl start newstron-fetch.service && sudo tail -n 3 /var/log/newstron/fetcher.log
 ```
-`feeds.yaml` holds ten generic feeds; edit it freely. The first fetch takes a few minutes (every item
+`feeds.yaml` holds eight security feeds (tiers 1 to 3); edit it freely. The first fetch takes a few minutes (every item
 is embedded). **Pass line:** the fetcher's own log (not the
 journal: under systemd it writes only to `/var/log/newstron/fetcher.log`) ends
 `fetcher complete: N new items` with N above 0, and the run exits 0; the first digest appears under
@@ -575,18 +581,19 @@ check). Then hand this list to someone who has not read the rest:
 2. Click a pane and type something. Close the tab, reopen it: is it still there? (Sessions live in
    tmux; the browser is a viewport.)
 3. In one pane, send a message to another agent with `amq_send`. Did the other pane receive a
-   doorbell line within a few seconds?
+   doorbell line? (Within seconds, unless someone typed or clicked in that pane in the last
+   minute: the orchestrator holds a ring until the pane has been quiet for 60 seconds.)
 4. Restart the memory service. Did a pane's next `chorus_init` return the same manifest hash as
    before the restart?
-5. `sudo systemctl list-timers | grep -E 'hook-detect|memory-backup'` — both scheduled? (The backup
-   timer does not ship in this version; until it does, one match is the pass.)
+5. `sudo systemctl list-timers | grep hook-detect` — scheduled?
 6. `grep -rl "$(hostname)" /srv/portal /etc/caddy /etc/systemd/system/ttyd-*` — only the Caddyfile
    should name the host, and only where you wrote it.
 7. `SRV=/srv/portal/portal bash tools/verify-mirror.sh` from your clone (`SRV` is the portal's web
    directory itself, as `install.sh` passes it; with a shorter one the three web files read "not
    installed"). It reports whether the clone is
    pushed, whether a deploy checkout (set `DEPLOY=` if you keep one) has drifted, and whether each
-   installed file in `tools/verify-mirror.pairs` still matches its source. The last line is
+   installed file in `tools/verify-mirror.pairs` still matches its source (a file the installer
+   renders, under an `@render` line, is compared with a fresh render of your tree). The last line is
    `RESULT: fully mirrored` (or `mirrored`, with notes that say why). Run it after every change you
    deploy by hand, and add a pair line for every file you install that it does not know.
 
